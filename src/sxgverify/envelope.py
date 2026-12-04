@@ -25,6 +25,7 @@ REQUIRED = ("cert-sha256", "cert-url", "date", "expires", "validity-url")
 ALGORITHM = "sxg1"
 B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_"
 HEX = "0123456789abcdefABCDEF"
+HEX_LOWER = "0123456789abcdef"
 HOST_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789.-"
 SIGN_KEYS = ("cert", "key", "now_ms", "payload", "request", "signature")
 SKEW_MS = 5000
@@ -41,7 +42,7 @@ def sxg_policy(profile=DEFAULT_PROFILE):
     """Return the caps that an envelope inspected under this profile obeys."""
     if profile not in PROFILES:
         raise ValueError(ERROR)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = PROFILES[profile]
     return {
         "profile": profile,
         "max_window_ms": entry["max_window_ms"],
@@ -146,6 +147,9 @@ def parse_signature(text):
     algorithm, dash, value = body.partition("-")
     if algorithm != ALGORITHM or not dash or not value:
         raise ValueError(ERROR)
+    core = value.rstrip("=")
+    if not core or any(ch not in B64_CHARS for ch in core):
+        raise ValueError(ERROR)
     params = []
     if separator:
         for chunk in rest.split(";"):
@@ -155,26 +159,43 @@ def parse_signature(text):
             val = val.strip()
             if not equals or not name:
                 raise ValueError(ERROR)
-            if val.startswith('"'):
-                if len(val) < 3 or not val.endswith('"'):
+            if val.startswith('"') or val.endswith('"'):
+                if len(val) < 3 or not (val.startswith('"') and val.endswith('"')):
                     raise ValueError(ERROR)
+                val = val[1:-1]
             params.append({"name": name, "value": val})
     return {"algorithm": algorithm, "value": value, "params": params}
 
 
 def _hex_field(value, size):
     text = str(value)
-    if len(text) != size * 2 or any(ch not in HEX for ch in text):
+    if len(text) != size * 2 or any(ch not in HEX_LOWER for ch in text):
         raise ValueError(ERROR)
-    return text.lower()
+    return text
+
+
+def _seconds(value):
+    text = str(value)
+    if not text or any(ch not in "0123456789" for ch in text):
+        raise ValueError(ERROR)
+    return int(text)
+
+
+def _cert_digest(value):
+    text = str(value)
+    if len(text) != 64 or any(ch not in HEX for ch in text):
+        raise ValueError(ERROR)
+    return text
 
 
 def _b64_bytes(value):
     text = str(value)
-    if not text or any(ch not in B64_CHARS for ch in text):
+    core = text.rstrip("=")
+    if not core or any(ch not in B64_CHARS for ch in core):
         raise ValueError(ERROR)
+    padded = core + "=" * (-len(core) % 4)
     try:
-        return base64.b64decode(text, altchars=b"-_", validate=True)
+        return base64.b64decode(padded, altchars=b"-_", validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError(ERROR) from exc
 
@@ -189,9 +210,9 @@ def canonical_params(record):
     if tuple(sorted(table)) != REQUIRED:
         raise ValueError(ERROR)
     try:
-        date = int(table["date"])
-        expires = int(table["expires"])
-    except (TypeError, ValueError) as exc:
+        date = _seconds(table["date"])
+        expires = _seconds(table["expires"])
+    except ValueError as exc:
         raise ValueError(ERROR) from exc
     if not 1 <= date <= 0xFFFFFFFF or not 1 <= expires <= 0xFFFFFFFF:
         raise ValueError(ERROR)
@@ -216,6 +237,7 @@ def signing_string(bundle, params):
             params["cert-sha256"],
             str(params["date"]),
             str(params["expires"]),
+            params["validity-url"],
         ]
     )
 
@@ -223,7 +245,11 @@ def signing_string(bundle, params):
 def verify_signature(bundle, params, profile=DEFAULT_PROFILE):
     """Check the certificate binding, the clock and the HMAC."""
     caps = sxg_policy(profile)
-    cert = _hex_field(bundle["cert"]["sha256"], 32)
+    cert = _cert_digest(bundle["cert"]["sha256"])
+    if caps["require_cert"] and cert != params["cert-sha256"]:
+        raise ValueError(ERROR)
+    if bundle["request"]["payload_sha256"] != bundle["payload"]["sha256"]:
+        raise ValueError(ERROR)
     key = str(bundle["key"])
     if len(key) % 2 or any(ch not in HEX for ch in key):
         raise ValueError(ERROR)
@@ -239,6 +265,7 @@ def verify_signature(bundle, params, profile=DEFAULT_PROFILE):
         "cert_sha256": cert,
         "date": params["date"],
         "expires": params["expires"],
+        "window_ms": (params["expires"] - params["date"]) * 1000,
         "key_bytes": len(raw),
     }
 
@@ -273,6 +300,7 @@ def inspect_sxg(document, profile=DEFAULT_PROFILE):
         "stages": [],
         "profile": profile,
         "envelope": None,
+        "checked": None,
         "digest": None,
     }
     attempted = ["parse"]
@@ -298,14 +326,17 @@ def inspect_sxg(document, profile=DEFAULT_PROFILE):
     result["stage"] = "cert"
     attempted.append("cert")
     try:
-        cert = _hex_field(bundle["cert"]["sha256"], 32)
+        cert = _cert_digest(bundle["cert"]["sha256"])
     except ValueError:
         result.update(reason="bad_certificate", stages=list(attempted))
+        return result
+    if caps["require_cert"] and cert != params["cert-sha256"]:
+        result.update(reason="cert_mismatch", stages=list(attempted))
         return result
     result["stage"] = "window"
     attempted.append("window")
     window = (params["expires"] - params["date"]) * 1000
-    if window > 604800000:
+    if window > caps["max_window_ms"]:
         result.update(reason="window_too_long", stages=list(attempted))
         return result
     start = params["date"] * 1000 - SKEW_MS
@@ -313,7 +344,7 @@ def inspect_sxg(document, profile=DEFAULT_PROFILE):
     if bundle["now_ms"] < start:
         result.update(reason="not_yet_valid", stages=list(attempted))
         return result
-    if bundle["now_ms"] > stop:
+    if bundle["now_ms"] >= stop:
         result.update(reason="expired", stages=list(attempted))
         return result
     result["stage"] = "verify"
